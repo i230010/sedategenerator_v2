@@ -115,4 +115,3 @@ def simple_round(x: float) -> int:
     
 def calc_delta_t(year: int, month: int = 1) -> int:
     return simple_round(calc_delta_t_float(year, month))
-

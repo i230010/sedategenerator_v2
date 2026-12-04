@@ -333,14 +333,14 @@ def main():
         "--start",
         type=int,
         required=True,
-        help="Start year (int)",
+        help="Start year (ut1, int)",
     )
 
     parser.add_argument(
         "--end", 
         type=int, 
         required=True, 
-        help="End year (int)"
+        help="End year (ut1, int)"
     )
 
     parser.add_argument(
@@ -350,19 +350,9 @@ def main():
         help="Step (in seconds)(int)"
     )
     
-    parser.add_argument(
-        "--ttm", 
-        type=int, 
-        required=True, 
-        help="Step (in seconds)(int)"
-    )
-
     args = parser.parse_args()
     
     tt_mode = False
-    
-    if(args.ttm == 1):
-        tt_mode = True
 
     t1: dt.datetime = dt.datetime(int(args.start), 1, 1, 0, 0, 0)
     t2: dt.datetime = dt.datetime(int(args.end), 1, 1, 0, 0, 0)

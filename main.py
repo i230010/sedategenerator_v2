@@ -7,7 +7,6 @@ import argparse
 import os
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache, partial
-from scipy.optimize import brentq
 import constants as c
 import ephempath as p
 import asdatetime as dt
@@ -189,9 +188,6 @@ def poly(a: tuple[float, float, float, float], t: float) -> float:
 def polyddx(a: tuple[float, float, float, float], t: float) -> float:
     return a[1] + a[2]*t*2 + a[3]*t*t*3
 
-def distanceddx(t: float, x: tuple[float, float, float, float], y: tuple[float, float, float, float]) -> float:
-    return 2*(poly(x, t)*polyddx(x, t) + poly(y, t)*polyddx(y, t))
-
 def simple_round(x: float) -> int:
     return math.floor(x + 0.5) if x >= 0 else math.ceil(x - 0.5)
 
@@ -246,11 +242,6 @@ def narrow(
     u: float = micro_find(d0[5], dp1[5])
     tanf1: float = d0[6]
     tanf2: float= d0[7]
-    tt_redef = brentq(distanceddx, -5, 5, args=(x, y))
-    tt = tround.copy()
-    tt = tt + dt.timedelta(0, 0, 0, int(simple_round(tt_redef * 3600)))
-    ut1 = tt.copy()
-    ut1 = ut1 - dt.timedelta(0, 0, 0, delta_t_new)
 
     return ( f"{ut1.isoformat()},{tt.isoformat()},{delta_t_new},{tround.isoformat()},{x[0]:.10f},{x[1]:.10f},{x[2]:.10f},{x[3]:.10f},{y[0]:.10f},{y[1]:.10f},{y[2]:.10f},{y[3]:.10f},{d[0]:.10f},{d[1]:.10f},{d[2]:.10f},{d[3]:.10f},{l1[0]:.10f},{l1[1]:.10f},{l1[2]:.10f},{l1[3]:.10f},{l2[0]:.10f},{l2[1]:.10f},{l2[2]:.10f},{l2[3]:.10f},{u[0]:.10f},{u[1]:.10f},{u[2]:.10f},{u[3]:.10f},{tanf1:.10f},{tanf2:.10f}" )
 

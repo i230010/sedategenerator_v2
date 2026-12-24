@@ -4,6 +4,9 @@ import vector
 from skyfield.api import load, GREGORIAN_START
 from skyfield.units import Angle
 import argparse
+import os
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache, partial
 from scipy.optimize import brentq
 import constants as c
 import ephempath as p
@@ -13,21 +16,79 @@ import deltatnew as deltat
 def km_to_earth_radii(km: float) -> float:
     return km / c.EARTH_RADIUS_KM
 
+# Margin (radians) under which a sampled close approach is examined closely
+NEAR_MISS_RAD = 0.01
+
+CSV_HEADER = (
+    "Datetime in UT1,Datetime in TT,Delta T in seconds,Datetime T0 in TT,"
+    "x0,x1,x2,x3,y0,y1,y2,y3,d0,d1,d2,d3,l10,l11,l12,l13,l20,l21,l22,l23,u0,u1,u2,u3,tanf1,tanf2"
+)
+
+@lru_cache(maxsize=None)
+def load_ephemeris():
+    """Open de421.bsp once per process instead of on every call."""
+    return load(p.EPHEM_PATH)
+
+@lru_cache(maxsize=None)
+def load_search_timescale():
+    ts = load.timescale()
+    ts.julian_calendar_cutoff = GREGORIAN_START
+    return ts
+
+def eclipse_check(
+    start: dt.datetime,
+    offsets: np.ndarray,
+    tt_mode: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Test many instants (start + offsets, in seconds) in one Skyfield call.
+
+    Returns the Sun-Moon separation and how far it is above the eclipse limit
+    (margin <= 0 means an eclipse is happening somewhere on Earth).
+    """
+    eph = load_ephemeris()
+    ts = load_search_timescale()
+    earth, sun, moon = eph["earth"], eph["sun"], eph["moon"]
+
+    make_time = ts.tt if tt_mode else ts.ut1
+    # Skyfield accepts seconds beyond 59 and carries them into later days.
+    sf_time = make_time(
+        start.year, start.month, start.day,
+        start.hour, start.minute, start.second + offsets
+    )
+
+    observer = earth.at(sf_time)
+    sun_pos = observer.observe(sun)
+    moon_pos = observer.observe(moon)
+
+    sep_angle = moon_pos.separation_from(sun_pos).radians
+    threshold = np.arcsin(
+        (c.MOON_RADIUS_KM + c.EARTH_RADIUS_KM) / moon_pos.distance().km
+    ) + np.arcsin(
+        (c.SUN_RADIUS_KM - c.EARTH_RADIUS_KM) / sun_pos.distance().km
+    )
+    return sep_angle, sep_angle - threshold
+
+@lru_cache(maxsize=None)
+def load_delta_t_timescale(delta_t: int):
+    """Building a timescale is slow, so keep one for each Delta T value."""
+    ts = load.timescale(delta_t=delta_t)
+    ts.julian_calendar_cutoff = GREGORIAN_START
+    return ts
+
 def find_coeffs_tt(
     t: dt.datetime,
 ) -> tuple[float, float, float, float, float, float, float, float]:
-    planets = load(p.EPHEM_PATH)
+    planets = load_ephemeris()
     earth, sun, moon = planets["earth"], planets["sun"], planets["moon"]
 
-    ts = load.timescale(delta_t = deltat.calc_delta_t(t.year, t.month))
-    ts.julian_calendar_cutoff = GREGORIAN_START
+    ts = load_delta_t_timescale(deltat.calc_delta_t(t.year, t.month))
     t_sf = ts.tt(t.year, t.month, t.day, t.hour, t.minute, t.second)
 
-    obs_sun = earth.at(t_sf).observe(sun)
-    obs_moon = earth.at(t_sf).observe(moon)
+    obs_sun = earth.at(t_sf).observe(sun).apparent()
+    obs_moon = earth.at(t_sf).observe(moon).apparent()
 
-    sun_ra, sun_dec, sun_dist = obs_sun.radec()
-    moon_ra, moon_dec, moon_dist = obs_moon.radec()
+    sun_ra, sun_dec, sun_dist = obs_sun.radec(epoch="date")
+    moon_ra, moon_dec, moon_dist = obs_moon.radec(epoch="date")
 
     sun_radius_r: float = km_to_earth_radii(sun_dist.km)
     moon_radius_r: float = km_to_earth_radii(moon_dist.km)
@@ -53,7 +114,7 @@ def find_coeffs_tt(
     shadow_axis_angle: float = math.atan2(shadow_vec.y, shadow_vec.x) 
     shadow_decl: float = math.asin(shadow_vec.z / shadow_dist)
     sun_hour_angle: float = (
-        Angle(degrees=t_sf.gmst * 15).radians - shadow_axis_angle
+        Angle(degrees=t_sf.gmst * 15 + c.DELTA_LAMBDA_FACTOR).radians - shadow_axis_angle
     ) % (2.0 * math.pi)
 
     moon_x: float = moon_radius_r * (
@@ -135,78 +196,12 @@ def simple_round(x: float) -> int:
     return math.floor(x + 0.5) if x >= 0 else math.ceil(x - 0.5)
 
 def narrow(
-    start: dt.datetime,
-    end: dt.datetime,
+    min_time: dt.datetime,
     tt_mode: bool
-) -> None:
-    
-    if start > end:
-        raise ValueError("start must be earlier than or equal to end")
-    
-    eph = load(p.EPHEM_PATH)
-    ts = load.timescale()
-    ts.julian_calendar_cutoff = GREGORIAN_START
+) -> str:
+    """Build the CSV row for the eclipse whose closest approach is min_time."""
 
-    earth, sun, moon = eph["earth"], eph["sun"], eph["moon"]
-
-    current_time: dt.datetime = start.copy()
-    
-    separations: list[float] = []
-    timestamps: list[dt.datetime] = []
-    
-    while current_time <= end:
-        delta_t_new: int = deltat.calc_delta_t(current_time.year, current_time.month)
-
-        sf_time = ts.ut1(
-            current_time.year,
-            current_time.month,
-            current_time.day,
-            current_time.hour,
-            current_time.minute,
-            current_time.second
-        )
-            
-        if(tt_mode == True):
-            sf_time = ts.tt(
-                current_time.year,
-                current_time.month,
-                current_time.day,
-                current_time.hour,
-                current_time.minute,
-                current_time.second
-            )
-
-        sf_time.delta_t = delta_t_new
-
-        sun_pos = earth.at(sf_time).observe(sun)
-        moon_pos = earth.at(sf_time).observe(moon)
-
-        sep_angle: float = moon_pos.separation_from(sun_pos).radians
-
-        sun_dist_km: float = sun_pos.distance().km
-        moon_dist_km: float = moon_pos.distance().km
-
-        threshold: float = math.asin(
-            (c.MOON_RADIUS_KM + c.EARTH_RADIUS_KM) / moon_dist_km
-        ) + math.asin(
-            (c.SUN_RADIUS_KM - c.EARTH_RADIUS_KM) / sun_dist_km
-        )
-
-        if sep_angle <= threshold:
-            separations.append(sep_angle)
-            timestamps.append(current_time.copy())
-            current_time.add_second()
-        else:
-            current_time.add_second()
-        
-    if not separations:
-        print("None")
-            
-    min_sep: float = min(separations)
-    min_index: int = separations.index(min_sep)
-    min_time: dt.datetime = timestamps[min_index]
-
-    delta_t_new: int = deltat.calc_delta_t(current_time.year, current_time.month)
+    delta_t_new: int = deltat.calc_delta_t(min_time.year, min_time.month)
 
     ut1: dt.datetime = min_time.copy()
     tt: dt.datetime = min_time.copy()
@@ -257,72 +252,55 @@ def narrow(
     ut1 = tt.copy()
     ut1 = ut1 - dt.timedelta(0, 0, 0, delta_t_new)
 
-    print( f"{ut1.isoformat()} UT1,{tt.isoformat()} TT,{delta_t_new}s,{tround.isoformat()} TT,{x[0]:.10f},{x[1]:.10f},{x[2]:.10f},{x[3]:.10f},{y[0]:.10f},{y[1]:.10f},{y[2]:.10f},{y[3]:.10f},{d[0]:.10f},{d[1]:.10f},{d[2]:.10f},{d[3]:.10f},{l1[0]:.10f},{l1[1]:.10f},{l1[2]:.10f},{l1[3]:.10f},{l2[0]:.10f},{l2[1]:.10f},{l2[2]:.10f},{l2[3]:.10f},{u[0]:.10f},{u[1]:.10f},{u[2]:.10f},{u[3]:.10f},{tanf1:.10f},{tanf2:.10f}" )
+    return ( f"{ut1.isoformat()},{tt.isoformat()},{delta_t_new},{tround.isoformat()},{x[0]:.10f},{x[1]:.10f},{x[2]:.10f},{x[3]:.10f},{y[0]:.10f},{y[1]:.10f},{y[2]:.10f},{y[3]:.10f},{d[0]:.10f},{d[1]:.10f},{d[2]:.10f},{d[3]:.10f},{l1[0]:.10f},{l1[1]:.10f},{l1[2]:.10f},{l1[3]:.10f},{l2[0]:.10f},{l2[1]:.10f},{l2[2]:.10f},{l2[3]:.10f},{u[0]:.10f},{u[1]:.10f},{u[2]:.10f},{u[3]:.10f},{tanf1:.10f},{tanf2:.10f}" )
 
 def find(
     start: dt.datetime,
     end: dt.datetime,
-    step: dt.timedelta,
+    step: int,
     tt_mode: bool
-) -> None:
-    
-    if start > end:
-        raise ValueError("start must be earlier than or equal to end")
-    
-    eph = load(p.EPHEM_PATH)
-    ts = load.timescale()
-    ts.julian_calendar_cutoff = GREGORIAN_START
+) -> list[dt.datetime]:
+    """Return the instant of closest approach of every eclipse in [start, end).
 
-    earth, sun, moon = eph["earth"], eph["sun"], eph["moon"]
+    1. Sample every `step` seconds and pick out each local minimum of the
+       margin that is close to the limit (these are the near misses too).
+    2. Zoom in on all of them at once: every 60 s, then every second.
+    Short eclipses cannot slip between samples this way.
+    """
+    span = (end - start).total_seconds
 
-    current_time: dt.datetime = start.copy()
+    # One extra sample on each side, so minima at the edges are seen
+    coarse = np.arange(-2 * step, span + 2 * step + 1, step)
+    _, margin = eclipse_check(start, coarse, tt_mode)
+    inner = margin[1:-1]
+    close = (inner <= margin[:-2]) & (inner < margin[2:]) & (inner < NEAR_MISS_RAD)
+    centres = coarse[1:-1][close]
+    if not len(centres):
+        return []
 
-    while current_time <= end:
-        delta_t_new: int = deltat.calc_delta_t(current_time.year, current_time.month)
-        
-        sf_time = ts.ut1(
-            current_time.year,
-            current_time.month,
-            current_time.day,
-            current_time.hour,
-            current_time.minute,
-            current_time.second
-        )
-            
-        if(tt_mode == True):
-            sf_time = ts.tt(
-                current_time.year,
-                current_time.month,
-                current_time.day,
-                current_time.hour,
-                current_time.minute,
-                current_time.second
-            )
-            
-        sf_time.delta_t = delta_t_new
+    rows = np.arange(len(centres))
+    for half_width, spacing in ((step, 60), (60, 1)):
+        window = np.arange(-half_width, half_width + 1, spacing)
+        samples = centres[:, None] + window
+        sep, margin = (v.reshape(samples.shape) for v in
+                       eclipse_check(start, samples.ravel(), tt_mode))
+        # Prefer instants inside the limit, then the smallest separation
+        score = np.where(margin <= 0, sep, sep + 10.0)
+        best = score.argmin(axis=1)
+        centres = samples[rows, best]
 
-        sun_pos = earth.at(sf_time).observe(sun)
-        moon_pos = earth.at(sf_time).observe(moon)
+    eclipses = centres[(margin[rows, best] <= 0) & (centres >= 0) & (centres < span)]
+    return [start + dt.timedelta(0, 0, 0, int(t)) for t in eclipses]
 
-        sep_angle: float = moon_pos.separation_from(sun_pos).radians
-
-        sun_dist_km: float = sun_pos.distance().km
-        moon_dist_km: float = moon_pos.distance().km
-
-        threshold: float = math.asin(
-            (c.MOON_RADIUS_KM + c.EARTH_RADIUS_KM) / moon_dist_km
-        ) + math.asin(
-            (c.SUN_RADIUS_KM - c.EARTH_RADIUS_KM) / sun_dist_km
-        )
-
-        if sep_angle <= threshold:
-            t1: dt.datetime = current_time.copy()
-            t2: dt.datetime = t1.copy()
-            t2.add_hours(4)
-            narrow(t1, t2, tt_mode)
-            current_time.add_days(27)
-        else:
-            current_time: dt.datetime = current_time + step    
+def process_years(
+    years: tuple[int, int],
+    step: int,
+    tt_mode: bool
+) -> list[str]:
+    """Search one block of years and return its CSV rows."""
+    start = dt.datetime(years[0], 1, 1, 0, 0, 0)
+    end = dt.datetime(years[1], 1, 1, 0, 0, 0)
+    return [narrow(t, tt_mode) for t in find(start, end, step, tt_mode)]
 
 def main():
     parser = argparse.ArgumentParser(
@@ -347,17 +325,44 @@ def main():
         "--step", 
         type=int, 
         required=True, 
-        help="Step (in seconds)(int)"
+        help="Coarse search step in seconds (results do not depend on it)"
     )
     
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=os.cpu_count() or 1,
+        help="Number of processes (default: all CPU cores)"
+    )
+
     args = parser.parse_args()
+    if args.step <= 0 or args.workers <= 0:
+        parser.error("--step and --workers must be positive")
+    if args.end <= args.start:
+        parser.error("--end must be a later year than --start")
     
     tt_mode = False
 
-    t1: dt.datetime = dt.datetime(int(args.start), 1, 1, 0, 0, 0)
-    t2: dt.datetime = dt.datetime(int(args.end), 1, 1, 0, 0, 0)
-    step = dt.timedelta(0, 0, 0, int(args.step))
-    find(t1, t2, step, tt_mode)
+    # --step sets the first, coarse pass. It is kept between 10 minutes and
+    # 1 hour: finer is wasted work, coarser could skip over a new moon.
+    step = min(max(args.step, 600), 3600)
+
+    blocks = [
+        (year, min(year + 5, args.end))
+        for year in range(args.start, args.end, 5)
+    ]
+    work = partial(process_years, step=step, tt_mode=tt_mode)
+
+    print(CSV_HEADER)
+    if args.workers == 1 or len(blocks) < 2:
+        for rows in map(work, blocks):
+            for row in rows:
+                print(row)
+    else:
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            for rows in pool.map(work, blocks):
+                for row in rows:
+                    print(row)
 
 if(__name__ == "__main__"):
     main()
